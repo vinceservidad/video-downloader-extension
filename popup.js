@@ -81,6 +81,37 @@ function statusText(job) {
   return "";
 }
 
+// Pure: (job, local phase, live download progress) -> what a card displays.
+function cardView(job, local, live, isStream) {
+  const idle = isStream ? "Download (merge stream)" : "Download";
+  const active = !!job && ACTIVE.has(job.status);
+  const v = {
+    btnDisabled: active,
+    btnText: active ? "Downloading…" : job?.status === "done" ? "Download again" : job?.status === "error" ? "Try again" : idle,
+    cancelVisible: active,
+    text: job ? statusText(job) : "",
+    cls: job?.status === "done" ? "ok" : job?.status === "error" ? "err" : "",
+    bar: job?.status === "downloading" || job?.status === "muxing",
+    mux: job?.status === "muxing",
+    pct: job?.total ? Math.min(100, Math.floor((job.done / job.total) * 100)) : 0,
+    detail: job?.status === "error" && job.detail ? job.detail : "",
+  };
+  if (job?.status === "saving" && live) {
+    v.text = live.total ? `Downloading ${Math.floor((live.received / live.total) * 100)}% (${mb(live.received)} of ${mb(live.total)})` : `Downloading ${mb(live.received)}…`;
+    v.bar = !!live.total;
+    v.pct = live.total ? Math.floor((live.received / live.total) * 100) : 0;
+  }
+  if (local) {
+    v.text = local.text;
+    v.cls = local.phase === "failed" ? "err" : "";
+    v.detail = "";
+    v.bar = false;
+    v.cancelVisible = false;
+    v.btnDisabled = local.phase === "requesting";
+  }
+  return v;
+}
+
 function makeCard(item, { label, recommended, suffix, jobOnly }) {
   const card = document.createElement("div");
   card.className = "item";
@@ -140,38 +171,55 @@ function makeCard(item, { label, recommended, suffix, jobOnly }) {
   // could pick up the current lesson's player instead.
   if (jobOnly) btn.style.display = "none";
 
+  // Card state: the last job shown, a local phase for what this popup itself
+  // is doing (requesting | failed | elsewhere), and live Chrome-download
+  // progress. show() below is the only code that writes the card's DOM.
+  const st = { job: null, local: null, live: null };
   let pollTimer = null;
-  function show(job) {
-    const active = ACTIVE.has(job.status);
-    btn.disabled = active;
-    btn.textContent = active
-      ? "Downloading…"
-      : job.status === "done"
-        ? "Download again"
-        : job.status === "error"
-          ? "Try again"
-          : isStream
-            ? "Download (merge stream)"
-            : "Download";
-    cancel.style.display = active ? "block" : "none";
-    status.textContent = statusText(job);
-    status.className = "status" + (job.status === "done" ? " ok" : job.status === "error" ? " err" : "");
-    const pct = job.total ? Math.min(100, Math.floor((job.done / job.total) * 100)) : 0;
-    bar.style.display = job.status === "downloading" || job.status === "muxing" ? "block" : "none";
-    bar.classList.toggle("mux", job.status === "muxing");
-    fill.style.width = pct + "%";
-    details.hidden = !(job.status === "error" && job.detail);
-    detailText.textContent = job.detail || "";
-    // Chrome is streaming the file itself (e.g. Loom's MP4): show its progress.
+  let gen = 0; // bumped on every job change; stale async polls compare against it
+
+  function show() {
+    const v = cardView(st.job, st.local, st.live, isStream);
+    btn.disabled = v.btnDisabled;
+    btn.textContent = v.btnText;
+    cancel.style.display = v.cancelVisible ? "block" : "none";
+    status.textContent = v.text;
+    status.className = "status" + (v.cls ? " " + v.cls : "");
+    bar.style.display = v.bar ? "block" : "none";
+    bar.classList.toggle("mux", v.mux);
+    fill.style.width = v.pct + "%";
+    details.hidden = !v.detail;
+    detailText.textContent = v.detail;
+  }
+
+  function setLocal(phase, text) {
+    st.local = phase ? { phase, text } : null;
+    show();
+  }
+
+  function setJob(job) {
+    const changed = !st.job || st.job.id !== job.id || st.job.updatedAt !== job.updatedAt || st.job.status !== job.status;
+    st.job = job;
+    if (changed) {
+      st.local = null; // a real job update supersedes our local guess
+      st.live = null;
+      gen++;
+    }
+    show();
     clearInterval(pollTimer);
+    pollTimer = null;
+    // Chrome is streaming the file itself (e.g. Loom's MP4): show its progress.
     if (job.status === "saving" && job.downloadId != null) {
+      const g = gen;
       const poll = async () => {
+        const stale = () => g !== gen || st.job?.status !== "saving";
+        if (stale()) return clearInterval(pollTimer);
         const [d] = await chrome.downloads.search({ id: job.downloadId }).catch(() => []);
+        if (stale()) return clearInterval(pollTimer); // the card moved on while we waited
         if (!d || d.state !== "in_progress" || !d.bytesReceived) return;
         const t = d.totalBytes > 0 ? d.totalBytes : 0;
-        status.textContent = t ? `Downloading ${Math.floor((d.bytesReceived / t) * 100)}% (${mb(d.bytesReceived)} of ${mb(t)})` : `Downloading ${mb(d.bytesReceived)}…`;
-        bar.style.display = t ? "block" : "none";
-        fill.style.width = (t ? Math.floor((d.bytesReceived / t) * 100) : 0) + "%";
+        st.live = { received: d.bytesReceived, total: t };
+        show();
       };
       poll();
       pollTimer = setInterval(poll, 1000);
@@ -179,10 +227,8 @@ function makeCard(item, { label, recommended, suffix, jobOnly }) {
   }
 
   btn.addEventListener("click", async () => {
-    btn.disabled = true;
-    status.className = "status";
-    status.textContent = "Starting…";
-    details.hidden = true;
+    if (activeTabId === null) return setLocal("failed", "Error: no active tab");
+    setLocal("requesting", "Starting…");
     const res = await send({
       type: "popup:download",
       pageUrl,
@@ -193,24 +239,21 @@ function makeCard(item, { label, recommended, suffix, jobOnly }) {
       item: { url: item.url, kind: item.kind, name: fname.value },
     });
     if (!res?.ok) {
-      status.className = "status err";
-      status.textContent = "Error: " + (res?.error || "the extension didn't respond — reload it and try again");
-      btn.disabled = false;
+      setLocal("failed", "Error: " + (res?.error || "the extension didn't respond — reload it and try again"));
     } else if (res.existing && res.url !== item.url) {
       // Same Loom video, already downloading from another entry.
-      status.textContent = "Already downloading this video (see its card).";
-      btn.disabled = false;
+      setLocal("elsewhere", "Already downloading this video (see its card).");
     }
-    // Progress arrives as "job:update" messages.
+    // Otherwise progress arrives as "job:update" messages.
   });
 
   cancel.addEventListener("click", async () => {
-    const job = jobsByUrl.get(item.url);
-    if (job) await send({ type: "popup:cancel", jobId: job.id });
+    // Cancel the job this card is showing, not whatever jobsByUrl holds now.
+    if (st.job && ACTIVE.has(st.job.status)) await send({ type: "popup:cancel", jobId: st.job.id });
   });
 
   card.append(fname, meta, actions, bar, status, details);
-  return { el: card, show };
+  return { el: card, show: setJob };
 }
 
 function render(res) {
@@ -218,7 +261,19 @@ function render(res) {
   const extra = res?.extra || [];
   cards.clear();
   jobsEl = null;
-  rendered = true;
+  phase = "ready";
+  if (res === undefined) {
+    // The service worker didn't answer (lastError): not the same as "nothing detected".
+    countEl.textContent = "";
+    listEl.innerHTML =
+      '<div class="empty down">The extension isn\'t responding.<br>Reload it from chrome://extensions, then reopen this popup.</div>';
+    return;
+  }
+  if (activeTabId === null) {
+    countEl.textContent = "";
+    listEl.innerHTML = '<div class="empty">Open a web page tab, then reopen this popup.</div>';
+    return;
+  }
   if (!primary.length) {
     countEl.textContent = "";
     listEl.innerHTML =
@@ -232,6 +287,7 @@ function render(res) {
 
   const add = (parent, item, opts) => {
     const c = makeCard(item, opts);
+    cards.get(item.url)?.el.remove(); // re-adopt: a job-only card for this URL gives way to the listed one
     cards.set(item.url, c);
     parent.appendChild(c.el);
     const job = jobsByUrl.get(item.url); // an update that arrived before the card
@@ -274,25 +330,26 @@ function render(res) {
 }
 
 function applyJob(job) {
-  if (job.tabId !== activeTabId) return;
+  if (activeTabId === null || job.tabId !== activeTabId) return;
   const prev = jobsByUrl.get(job.url);
   // Never let an older snapshot (e.g. the popup:list reply) undo a newer update,
   // but still make sure the newest one has a card.
   if (!prev || prev.updatedAt <= job.updatedAt) jobsByUrl.set(job.url, job);
   const latest = jobsByUrl.get(job.url);
-  if (rendered && !cards.has(job.url)) addJobCard(latest);
+  if (phase === "ready" && !cards.has(job.url)) addJobCard(latest);
   cards.get(job.url)?.show(latest);
 }
 
 // Recent jobs on this tab that no listed video card can show.
 let jobsEl = null;
-let rendered = false;
+let phase = "booting"; // booting: no list yet (updates are only recorded) | ready: rendered
 function addJobCard(job) {
   const recent = ACTIVE.has(job.status) || Date.now() - (job.updatedAt || 0) < 10 * 60_000;
   if (!recent) return;
   if (!jobsEl) {
     jobsEl = document.createElement("div");
-    listEl.querySelector(".empty")?.remove();
+    const empty = listEl.querySelector(".empty");
+    if (empty && !empty.classList.contains("down")) empty.remove(); // keep the "not responding" notice
     listEl.prepend(jobsEl);
   }
   const c = makeCard({ url: job.url, kind: job.kind, name: job.name, role: "job" }, { label: "Earlier download", jobOnly: true });
@@ -363,12 +420,13 @@ async function init() {
   pageUrl = tab?.url || "";
   // The tab title is the lesson title on Skool (e.g. "M4: Structure Overview").
   const title = cleanTitle((tab?.title || "video").replace(/\s*[-|·]\s*Skool.*$/i, ""));
-  const [res, lesson] = await Promise.all([send({ type: "popup:list", tabId: activeTabId }), getLesson()]);
+  const [res, lesson] = activeTabId === null ? [{ primary: [], extra: [], jobs: [] }, null] : await Promise.all([send({ type: "popup:list", tabId: activeTabId }), getLesson()]);
   // Prefix the lesson number from the sidebar: "03 - Title".
   const n = lesson?.number;
   baseName = n ? String(n).padStart(2, "0") + " - " + title : title;
   render(res);
-  for (const job of res?.jobs || []) applyJob(job);
+  // Jobs from the reply, plus updates that arrived while booting (keeps running jobs visible even if the reply failed).
+  for (const job of [...(res?.jobs || []), ...jobsByUrl.values()]) applyJob(job);
 }
 
 init();

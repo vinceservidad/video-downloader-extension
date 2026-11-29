@@ -53,20 +53,40 @@ async function postDone(msg) {
   for (let i = 0; i < 4; i++) {
     try {
       await post(msg);
-      return;
+      return true;
     } catch {
       await sleep(500 * (i + 1));
     }
   }
+  return false;
 }
 
 // ------------------------------------------------------------------ job queue
 const queue = []; // { id, item, ctrl }
 let active = null;
 
+// Job states: queued -> preparing (manifest/ffmpeg warm-up) -> downloading ->
+// muxing -> finalizing -> delivering -> done, or failed / canceled from any
+// non-terminal state. `job.stage` still carries the outbound stage string.
+const TERMINAL = new Set(["done", "failed", "canceled"]);
+const STATE_OF_STAGE = { download: "downloading", mux: "muxing", finalize: "finalizing" };
+
+// The single place a job changes state; owns the abort side effects.
+function transition(job, to) {
+  const from = job.state;
+  if (from === to || TERMINAL.has(from)) return false;
+  job.state = to;
+  if (to === "canceled") {
+    job.ctrl.abort();
+    // ffmpeg.exec can't be interrupted; kill the worker (it's reloaded on demand).
+    if (from === "muxing") resetFFmpeg("job canceled");
+  }
+  return true;
+}
+
 function enqueue(id, item) {
   if (!id || active?.id === id || queue.some((j) => j.id === id)) return; // idempotent
-  queue.push({ id, item, ctrl: new AbortController(), stage: "queued" });
+  queue.push({ id, item, ctrl: new AbortController(), stage: "queued", state: "queued" });
   if (active) post({ type: "offscreen:progress", jobId: id, stage: "queued", done: 0, total: 0 }).catch(() => {});
   pump();
 }
@@ -74,26 +94,36 @@ function enqueue(id, item) {
 function cancelJob(id) {
   const i = queue.findIndex((j) => j.id === id);
   if (i >= 0) {
-    queue.splice(i, 1);
+    const [job] = queue.splice(i, 1);
+    transition(job, "canceled");
     postDone({ type: "offscreen:done", jobId: id, ok: false, canceled: true, error: "Canceled" });
     return;
   }
-  if (active?.id === id) {
-    active.ctrl.abort();
-    // ffmpeg.exec can't be interrupted; kill the worker (it's reloaded on demand).
-    if (active.stage === "mux") resetFFmpeg();
-  }
+  if (active?.id === id) transition(active, "canceled");
 }
 
 async function pump() {
   if (active || !queue.length) return;
   const job = (active = queue.shift());
+  transition(job, "preparing");
   try {
     const r = await assemble(job);
+    // A cancel that landed after assemble finished its last await still wins.
+    if (job.ctrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
+    transition(job, "delivering");
     const blobUrl = URL.createObjectURL(r.blob);
-    await postDone({ type: "offscreen:done", jobId: job.id, ok: true, blobUrl, ext: r.ext, mode: r.mode, size: r.blob.size });
+    const delivered = await postDone({ type: "offscreen:done", jobId: job.id, ok: true, blobUrl, ext: r.ext, mode: r.mode, size: r.blob.size });
+    if (delivered) transition(job, "done");
+    else {
+      // The service worker never learned of this blob: don't leak it.
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {}
+      transition(job, "failed");
+    }
   } catch (e) {
     const canceled = job.ctrl.signal.aborted;
+    transition(job, canceled ? "canceled" : "failed");
     await postDone({
       type: "offscreen:done",
       jobId: job.id,
@@ -116,11 +146,15 @@ async function pump() {
 function reporter(job) {
   let lastPct = -1;
   let lastAt = 0;
+  let lastStage = null;
   return (stage, done, total) => {
     job.stage = stage;
+    if (STATE_OF_STAGE[stage]) transition(job, STATE_OF_STAGE[stage]);
     const pct = total ? Math.floor((done / total) * 100) : 0;
     const now = Date.now();
-    if (pct === lastPct && now - lastAt < 1000) return;
+    // A stage change always goes out; only same-stage ticks are throttled.
+    if (stage === lastStage && pct === lastPct && now - lastAt < 1000) return;
+    lastStage = stage;
     lastPct = pct;
     lastAt = now;
     post({ type: "offscreen:progress", jobId: job.id, stage, done, total }).catch(() => {});
@@ -129,6 +163,23 @@ function reporter(job) {
 
 // -------------------------------------------------------------------- fetching
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Sleep that ends early (rejecting like an aborted fetch) when `signal` aborts.
+function sleepAbortable(ms, signal) {
+  if (!signal) return sleep(ms);
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    if (signal.aborted) return fail();
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      fail();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function httpError(label, url, status, body) {
   let host = "?";
@@ -164,7 +215,7 @@ async function fetchOk(url, label, { signal, headers, attempts = 4, timeoutMs = 
       if (signal?.aborted) throw e;
       lastErr = new Error(`${TAG} ${label}: ${ctrl.signal.aborted ? "timed out" : e?.message || e}`);
       lastErr.network = true;
-      await sleep(400 * 2 ** i);
+      await sleepAbortable(400 * 2 ** i, signal);
       continue;
     }
     if (res.ok) {
@@ -184,7 +235,7 @@ async function fetchOk(url, label, { signal, headers, attempts = 4, timeoutMs = 
     lastErr = httpError(label, url, res.status, body);
     if (res.status !== 408 && res.status !== 429 && res.status < 500) throw lastErr;
     const retryAfter = parseInt(res.headers.get("retry-after") || "", 10);
-    await sleep(retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : 400 * 2 ** i);
+    await sleepAbortable(retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : 400 * 2 ** i, signal);
   }
   throw lastErr;
 }
@@ -238,7 +289,7 @@ async function fetchRange(url, label, { signal, range } = {}) {
     } catch (e) {
       // Body interrupted mid-stream: retry the whole request a couple of times.
       if (signal?.aborted || i >= 2) throw e;
-      await sleep(400 * 2 ** i);
+      await sleepAbortable(400 * 2 ** i, signal);
     }
   }
 }
@@ -476,13 +527,15 @@ async function fetchStream(parsed, tick, signal, concurrency) {
   const keyCache = new Map();
   function getKey(uri) {
     if (!keyCache.has(uri)) {
-      keyCache.set(
-        uri,
-        (async () => {
-          const buf = await fetchBytes(uri, "Key fetch failed", { signal });
-          return crypto.subtle.importKey("raw", buf, "AES-CBC", false, ["decrypt"]);
-        })()
-      );
+      const p = (async () => {
+        const buf = await fetchBytes(uri, "Key fetch failed", { signal });
+        return crypto.subtle.importKey("raw", buf, "AES-CBC", false, ["decrypt"]);
+      })();
+      keyCache.set(uri, p);
+      // Don't cache a failure: a later segment may retry the key fetch.
+      p.catch(() => {
+        if (keyCache.get(uri) === p) keyCache.delete(uri);
+      });
     }
     return keyCache.get(uri);
   }
@@ -650,6 +703,7 @@ async function assembleHlsInner(playlistUrl, quality, rep, job, signal) {
     return { blob: out, ext: ".mp4", mode: video.isFmp4 ? "fmp4-mp4" : "hls-mp4" };
   } catch (e) {
     if (signal.aborted) throw e;
+    transition(job, "finalizing"); // non-ffmpeg fallback: a cancel must not reset ffmpeg
     if (video.isFmp4) return { blob: new Blob(videoParts, { type: "video/mp4" }), ext: ".mp4", mode: "fmp4" };
     const mp4 = await transmuxTsToMp4(videoParts, signal);
     return { blob: mp4, ext: ".mp4", mode: "hls-mp4-muxjs" };
@@ -918,6 +972,7 @@ async function assembleDashInner(mpdUrl, quality, rep, job, signal) {
     return { blob: out, ext: outExt, mode: "dash-mp4" };
   } catch (e) {
     if (signal.aborted) throw e;
+    transition(job, "finalizing");
     return { blob: new Blob(videoParts, { type: vExt === "webm" ? "video/webm" : "video/mp4" }), ext: outExt, mode: "dash-raw" };
   }
 }
@@ -943,18 +998,23 @@ async function transmuxTsToMp4(parts, signal) {
 }
 
 // ----------------------------------------------------------------- ffmpeg.wasm
-// Cache the load *promise* so a pre-warm call and the mux call share one
-// instance instead of racing two loads; reset on failure so a retry can work.
-let _ffmpegPromise = null;
-let _ffmpeg = null;
-let _ffmpegLoading = null;
+// One host object for the wasm worker. States:
+//   unloaded -> loading -> ready <-> busy (exec running); loading may end in
+//   failed. reset(reason) is the only way out of loading/ready/busy: it
+//   terminates the worker (half-loaded included). The load promise is shared
+//   so a pre-warm and the mux call don't race two loads.
+const ffHost = { state: "unloaded", ff: null, promise: null, token: null };
 const _ffmpegLog = [];
 let _onMuxProgress = null;
 function loadFFmpeg() {
-  if (_ffmpegPromise) return _ffmpegPromise;
-  const p = (_ffmpegPromise = (async () => {
+  if ((ffHost.state === "ready" || ffHost.state === "busy") && ffHost.ff) return Promise.resolve(ffHost.ff);
+  if (ffHost.state === "loading") return ffHost.promise;
+  const token = (ffHost.token = {});
+  ffHost.state = "loading";
+  ffHost.ff = null;
+  const p = (ffHost.promise = (async () => {
     if (!self.FFmpegWASM) throw new Error("ffmpeg.js not loaded");
-    const ff = (_ffmpegLoading = new FFmpegWASM.FFmpeg());
+    const ff = (ffHost.ff = new FFmpegWASM.FFmpeg());
     ff.on("log", ({ message }) => {
       _ffmpegLog.push(message);
       if (_ffmpegLog.length > 40) _ffmpegLog.shift();
@@ -966,33 +1026,45 @@ function loadFFmpeg() {
     // worker, which lacks importScripts and can't load the UMD core. Omitting it
     // uses the default *classic* worker (auto-resolved from this script's folder),
     // which importScripts the core fine.
-    await ff.load({
-      coreURL: chrome.runtime.getURL("vendor/ffmpeg-core.js"),
-      wasmURL: chrome.runtime.getURL("vendor/ffmpeg-core.wasm"),
-    });
-    if (_ffmpegPromise !== p) {
+    try {
+      await ff.load({
+        coreURL: chrome.runtime.getURL("vendor/ffmpeg-core.js"),
+        wasmURL: chrome.runtime.getURL("vendor/ffmpeg-core.wasm"),
+      });
+    } catch (e) {
+      if (ffHost.token === token) resetFFmpeg("load failed", "failed");
+      else
+        try {
+          ff.terminate();
+        } catch {}
+      throw e;
+    }
+    if (ffHost.token !== token) {
       // resetFFmpeg() ran while we were loading: don't leave this worker behind.
-      ff.terminate();
+      try {
+        ff.terminate();
+      } catch {}
       throw new Error("ffmpeg was reset while loading");
     }
-    _ffmpegLoading = null;
-    _ffmpeg = ff;
+    ffHost.state = "ready";
     return ff;
   })());
   p.catch(() => {
-    if (_ffmpegPromise === p) _ffmpegPromise = null;
+    // Failure before a worker existed (e.g. script missing) never reaches reset.
+    if (ffHost.token === token && ffHost.state === "loading") resetFFmpeg("load failed", "failed");
   });
   return p;
 }
 // Drop the ffmpeg worker (after a crash/abort, or to cancel a running exec).
-function resetFFmpeg() {
-  for (const ff of [_ffmpeg, _ffmpegLoading]) {
-    try {
-      ff?.terminate();
-    } catch {}
-  }
-  _ffmpeg = _ffmpegLoading = null;
-  _ffmpegPromise = null;
+function resetFFmpeg(reason, next = "unloaded") {
+  const ff = ffHost.ff;
+  ffHost.token = null;
+  ffHost.ff = null;
+  ffHost.promise = null;
+  ffHost.state = next;
+  try {
+    ff?.terminate();
+  } catch {}
 }
 
 function ffmpegTail() {
@@ -1051,10 +1123,12 @@ async function ffmpegRemuxOnce(job, inputs, mapArgs, rep, useMount, outExt = ".m
     args.push(outPath);
     let code;
     try {
+      if (ffHost.ff === ff) ffHost.state = "busy";
       code = await ff.exec(args);
+      if (ffHost.ff === ff) ffHost.state = "ready";
     } catch (e) {
       // Worker crashed (e.g. out of memory) or was terminated by a cancel.
-      resetFFmpeg();
+      resetFFmpeg("exec failed");
       throw Object.assign(new Error(`${TAG} ffmpeg failed: ${e?.message || e}`), { mounted, crashed: true });
     }
     if (code !== 0) throw Object.assign(new Error(`${TAG} ffmpeg exit ${code}: ${ffmpegTail()}`), { mounted });
@@ -1066,7 +1140,7 @@ async function ffmpegRemuxOnce(job, inputs, mapArgs, rep, useMount, outExt = ".m
   } finally {
     _onMuxProgress = null;
     // Best-effort cleanup of the in-memory filesystem (skip if the worker died).
-    if (_ffmpeg === ff) {
+    if (ffHost.ff === ff) {
       const quiet = (p) => p.catch(() => {});
       await quiet(ff.deleteFile(outPath));
       for (const p of written) await quiet(ff.deleteFile(p));

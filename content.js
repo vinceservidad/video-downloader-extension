@@ -10,7 +10,10 @@
   if (window.__myVideoDownloaderLoaded) return;
   window.__myVideoDownloaderLoaded = true;
 
-  const reported = new Set();
+  const reported = new Set(); // confirmed delivered
+  const inflight = new Set(); // sends awaiting a response
+  const failures = new Map(); // url -> failed attempts (caps retries)
+  const MAX_ATTEMPTS = 5;
   let observer = null;
   let interval = null;
   let pending = null;
@@ -22,6 +25,9 @@
     observer?.disconnect();
     clearInterval(interval);
     clearTimeout(pending);
+    pending = null;
+    // Let a freshly injected copy in this same world start up.
+    window.__myVideoDownloaderLoaded = false;
     return false;
   }
 
@@ -34,12 +40,26 @@
     document.querySelectorAll("video source").forEach((s) => {
       if (s.src) urls.push(s.src);
     });
-    const fresh = urls.filter((u) => u && !u.startsWith("blob:") && !reported.has(u));
+    const fresh = urls.filter((u) => u && !u.startsWith("blob:") && !reported.has(u) && !inflight.has(u) &&
+      (failures.get(u) || 0) < MAX_ATTEMPTS);
     if (!fresh.length) return;
-    fresh.forEach((u) => reported.add(u));
+    fresh.forEach((u) => inflight.add(u));
+    const done = (ok) => {
+      fresh.forEach((u) => {
+        inflight.delete(u);
+        if (ok) reported.add(u);
+        else failures.set(u, (failures.get(u) || 0) + 1);
+      });
+    };
     try {
-      chrome.runtime.sendMessage({ type: "content:detections", urls: fresh }).catch(() => {});
-    } catch {}
+      // Only mark reported once delivery succeeded; failures retry on a later tick.
+      chrome.runtime.sendMessage({ type: "content:detections", urls: fresh }).then(
+        () => done(true),
+        () => done(false),
+      );
+    } catch {
+      done(false);
+    }
   }
 
   // Best-effort: this lesson's position in the classroom sidebar, so the popup
@@ -75,6 +95,7 @@
   }
 
   function tick() {
+    clearTimeout(pending);
     pending = null;
     if (alive()) collect();
   }
