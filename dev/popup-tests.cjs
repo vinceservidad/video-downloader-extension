@@ -121,6 +121,71 @@ const loomWorld = (opts = {}) => createWorld({ frames: { 1: [topFrame(), { frame
     ok(![...seen].some((t) => /Waiting for the previous/.test(t)), [...seen].join(' / '));
   });
 
+  await test('an in-flight download poll resolving after the job finished does not overwrite "Saved"', async () => {
+    const w = loomWorld({ downloadDelay: 150 });
+    w.startSW(); await tick();
+    const U = 'https://luna.loom.com/id/zz/hls/playlist.m3u8' + S;
+    w.req(1, U, { frameId: 5, documentId: 'doc-l1' });
+    await tick();
+    const origSearch = w.chrome.downloads.search;
+    w.chrome.downloads.search = (q) => new Promise((r) => setTimeout(() => r([{ id: q.id, state: 'in_progress', bytesReceived: 5e6, totalBytes: 1e7 }]), 1500));
+    const p = openPopup(w);
+    await tick(100);
+    await p.cardInfo(p.cards()[0]).btn.click();
+    await tick(2500);
+    w.chrome.downloads.search = origSearch;
+    const c = p.cardInfo(p.cards()[0]);
+    ok(/Saved ✓/.test(c.status.textContent), 'status ' + c.status.textContent);
+    ok(c.cancel.style.display === 'none', 'cancel still visible');
+  });
+
+  await test('service worker unreachable -> "not responding", not "No videos detected"', async () => {
+    const w = loomWorld();
+    w.startSW(); await tick();
+    const orig = w.deliver;
+    w.deliver = (from, msg, cb) => {
+      if (msg.type !== 'popup:list') return orig(from, msg, cb);
+      w.chrome.runtime.lastError = { message: 'Could not establish connection' }; cb(undefined); w.chrome.runtime.lastError = undefined;
+    };
+    const p = openPopup(w);
+    await tick(150);
+    const t = p.list.textContent;
+    ok(/isn't responding/.test(t) && !/No videos detected/.test(t), 'text ' + t);
+  });
+
+  await test('status text never shows a percentage above 100 (done > total)', async () => {
+    const w = loomWorld();
+    w.startSW(); await tick();
+    const p = openPopup(w);
+    await tick(100);
+    const base = { id: 'j', tabId: 1, url: 'u', kind: 'hls', done: 15, total: 10 };
+    for (const status of ['downloading', 'muxing']) {
+      for (const route of ['', 'frame']) {
+        const t = p.ctx.statusText({ ...base, status, route });
+        ok(![...t.matchAll(/(\d+)%/g)].some((m) => +m[1] > 100), `${status}/${route}: ${t}`);
+      }
+    }
+    ok(/Downloading 100% \(15\/10/.test(p.ctx.statusText({ ...base, status: 'downloading', route: '' })), 'clamped to 100');
+  });
+
+  await test('equal updatedAt: an active snapshot never replaces the terminal one of the same job', async () => {
+    const w = loomWorld();
+    w.startSW(); await tick();
+    const p = openPopup(w);
+    await tick(100);
+    const U = 'https://example.test/eq.m3u8';
+    const mk = (id, status, at) => ({ id, tabId: 1, url: U, name: 'n', kind: 'hls', status, stage: '', done: 0, total: 0, route: '', updatedAt: at, downloadId: null });
+    const shown = () => require('vm').runInContext('jobsByUrl', p.ctx).get(U);
+    p.ctx.applyJob(mk('a', 'downloading', 1));
+    p.ctx.applyJob(mk('a', 'done', 5));
+    p.ctx.applyJob(mk('a', 'saving', 5)); // e.g. the popup:list reply built in the same millisecond
+    ok(shown().status === 'done', 'shows ' + shown().status);
+    p.ctx.applyJob(mk('b', 'downloading', 5)); // a retry (new job id) in the same millisecond is not "the same job"
+    ok(shown().id === 'b', 'retry job should win, shows ' + shown().id);
+    p.ctx.applyJob(mk('b', 'downloading', 4)); // strictly older still loses
+    ok(shown().updatedAt === 5, 'older snapshot replaced newer');
+  });
+
   const failed = results.filter((r) => r[1] !== 'PASS').length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
   process.exit(failed ? 1 : 0);

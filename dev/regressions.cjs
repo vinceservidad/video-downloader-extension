@@ -12,6 +12,7 @@ const CASES = [
   ['regress-earlier-name.cjs', [/Earlier video/], [/Lesson Two\.mp4/]],
   ['regress-loom-one-card.cjs', [/reopen cards \[\s*'01 - Lesson One\|[^\]]*\]/s, /downloads \[ '[^']+' \]/]],
   ['regress-reconcile-wake.cjs', [/OK  quiet 90s .*final status: done/, /403 quiet 90s .*final status: done/]],
+  ['regress-state-machine.cjs', [/late progress kept status saving \| downloads after duplicate done: 1/, /status query failed -> queued/, /orphan saving -> error/, /frame settled -> error/]],
 ];
 let pass = 0;
 for (const [file, must, mustNot = []] of CASES) {

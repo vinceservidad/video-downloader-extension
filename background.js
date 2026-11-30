@@ -456,7 +456,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (type === "frame:progress") {
     // The reply lets the in-page download stop if the job was canceled.
     ready.then(() => {
-      if (!msg.check) onProgress(msg.jobId, "download", msg.done, msg.total);
+      // Only a job that is actually on the in-page route may be driven from here.
+      if (!msg.check && jobs.get(msg.jobId)?.route === "frame") onProgress(msg.jobId, "download", msg.done, msg.total);
       sendResponse({ canceled: !jobs.has(msg.jobId) || isTerminal(jobs.get(msg.jobId)) });
     });
     return true;
@@ -513,13 +514,35 @@ function isTerminal(job) {
   return TERMINAL.has(job?.status);
 }
 
-function patch(job, fields, persist = "soon") {
-  // A finished job stays finished (e.g. a step that resumes after a cancel).
-  if (isTerminal(job) && fields.status && !TERMINAL.has(fields.status)) return;
+// STATE TABLE. Status only moves forward through these ranks; terminal states
+// (rank 5) are sinks. Same-rank/same-status patches are fine (progress ticks).
+//   starting(0) < queued(1) < downloading(2) < muxing(3) < saving(4) < done|error|canceled(5)
+// Any non-terminal status may jump to a terminal one. The only legal backward
+// move is an explicit reroute (offscreen failed -> in-page "frame" fallback
+// restarts at downloading), requested with opts.reroute, and never out of
+// saving/terminal. `stage` (prepare/download/mux/save/...) is a sub-state
+// that travels with the status and is dropped together with it.
+const STATUS_RANK = { starting: 0, queued: 1, downloading: 2, muxing: 3, saving: 4, done: 5, error: 5, canceled: 5 };
+function canTransition(job, next, opts = {}) {
+  const from = job.status;
+  if (next === from || next === undefined) return true;
+  if (!(next in STATUS_RANK)) return false;
+  if (isTerminal(job)) return false; // a finished job stays finished
+  if (TERMINAL.has(next)) return true;
+  if (STATUS_RANK[next] > STATUS_RANK[from]) return true;
+  return !!opts.reroute && STATUS_RANK[from] < STATUS_RANK.saving;
+}
+
+// Guarded patch. Returns true if applied. If `fields.status` is an illegal
+// transition the WHOLE patch is dropped (its stage/done/total/route describe
+// the dropped status, so applying them alone would contradict the record).
+function patch(job, fields, persist = "soon", opts = {}) {
+  if (fields.status !== undefined && !canTransition(job, fields.status, opts)) return false;
   Object.assign(job, fields, { updatedAt: Date.now() });
   if (persist === "now") persistNow("jobs");
   else persistSoon("jobs", 500);
   broadcast(job);
+  return true;
 }
 
 // What the popup needs (never the blob URL or cookie-bearing internals).
@@ -652,6 +675,8 @@ async function runJobSteps(job) {
   // 1) Offscreen assembler, with cookies/referer injected via session DNR rules
   //    that only apply to this extension's own (tab-less) requests.
   patch(job, { route: "offscreen", status: "queued", stage: "prepare", assembleUrl: url, assembleKind: kind, skipFrame }, "now");
+  // installAuthRules removes this job's previous auth rules itself (no leaks on a
+  // reconcile re-run) and installs nothing for an already-finished job.
   job.ruleIds = await installAuthRules(job, url);
   if (isTerminal(job)) return;
   await ensureOffscreen();
@@ -671,16 +696,26 @@ function onProgress(jobId, stage, done, total) {
   const job = jobs.get(jobId);
   if (!job || isTerminal(job)) return;
   const status = stage === "queued" ? "queued" : stage === "mux" || stage === "finalize" ? "muxing" : "downloading";
-  patch(job, { status, stage, done: done || 0, total: total || 0 });
+  // Forward-only: a late/duplicate tick must not pull saving (or muxing) back.
+  if (!patch(job, { status, stage, done: done || 0, total: total || 0 })) return;
   badgeForJob(job);
 }
 
+// Jobs whose save was already started by this worker (covers the window before
+// downloadId/status "saving" are recorded).
+const saveStarted = new Set();
 async function onOffscreenDone(msg) {
   const job = jobs.get(msg.jobId);
   if (!job || isTerminal(job)) {
     if (msg.blobUrl) revokeBlob(msg.blobUrl);
     return;
   }
+  // Duplicate delivery (e.g. offscreen retry): never start a second download.
+  if (job.downloadId != null || job.status === "saving" || saveStarted.has(job.id)) {
+    if (msg.blobUrl && msg.blobUrl !== job.blobUrl) revokeBlob(msg.blobUrl);
+    return;
+  }
+  if (msg.ok) saveStarted.add(job.id);
   running.add(job.id); // so reconcileJobs() leaves it alone while we finish it
   try {
     await onOffscreenDoneSteps(job, msg);
@@ -704,7 +739,8 @@ async function onOffscreenDoneSteps(job, msg) {
   const authish = msg.httpStatus === 401 || msg.httpStatus === 403 || msg.network || msg.auth;
   if (authish && !job.skipFrame && !job.frameTried && job.assembleKind !== "dash") {
     job.frameTried = true;
-    patch(job, { route: "frame", status: "downloading", stage: "download", done: 0, total: 0 }, "now");
+    // Explicit reroute: the only legal backward status move (muxing -> downloading).
+    patch(job, { route: "frame", status: "downloading", stage: "download", done: 0, total: 0 }, "now", { reroute: true });
     // The frame also reports "frame:done" itself, in case this worker restarts.
     await onFrameResult(job, await tryFrameDownload(job));
     return;
@@ -765,6 +801,7 @@ function finishJob(job, status, extra = {}) {
 }
 
 function cleanupJob(job) {
+  saveStarted.delete(job.id);
   if (job.blobUrl) {
     revokeBlob(job.blobUrl);
     job.blobUrl = null;
@@ -773,8 +810,9 @@ function cleanupJob(job) {
     chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: job.ruleIds }).catch(() => {});
     job.ruleIds = [];
   }
-  if (job.uiHold) {
+  if (job.uiHold || job.uiShow) {
     job.uiHold = false;
+    job.uiShow = false;
     syncDownloadUi();
   }
   persistSoon("jobs", 100);
@@ -789,7 +827,9 @@ const running = new Set();
 async function reconcileJobs() {
   const open = [...jobs.values()].filter((j) => !isTerminal(j));
   if (!open.length) return;
-  let known = null;
+  // undefined = not asked yet; null = asked but the query failed (unknown, so the
+  // "offscreen lost the job" rule is skipped this pass); Set = authoritative.
+  let known;
   for (const j of open) {
     if (isTerminal(j) || running.has(j.id)) continue;
     const idle = () => Date.now() - (j.updatedAt || 0);
@@ -798,22 +838,31 @@ async function reconcileJobs() {
       if (!d) finishJob(j, "error", { error: "The download disappeared from Chrome's list.", detail: "download " + j.downloadId + " missing" });
       else if (d.state !== "in_progress") onDownloadEnded(j, d.state, d.error, d.filename);
     } else if (j.status === "starting") {
-      if (!running.has(j.id)) runJob(j).catch((e) => failJob(j.id, e));
+      runJob(j).catch((e) => failJob(j.id, e));
     } else if (j.route === "offscreen") {
-      if (!known) {
-        const st = (await hasOffscreen()) ? await sendToOffscreen({ type: "offscreen:status" }).catch(() => null) : null;
-        known = new Set([st?.active, ...(st?.queued || [])].filter(Boolean));
+      if (known === undefined) {
+        if (!(await hasOffscreen())) known = new Set(); // document gone: nothing is running
+        else {
+          const st = await sendToOffscreen({ type: "offscreen:status" }).catch(() => null);
+          known = st ? new Set([st.active, ...(st.queued || [])].filter(Boolean)) : null;
+        }
       }
       // Re-check after the awaits: the job may have moved on meanwhile.
       if (isTerminal(j) || j.route !== "offscreen" || j.downloadId != null || running.has(j.id)) continue;
-      if (!known.has(j.id) && idle() > 60_000) {
+      if (known && !known.has(j.id) && idle() > 60_000) {
         finishJob(j, "error", {
           error: "The download stopped unexpectedly (the video may be too large for the browser). Try a lower quality.",
           detail: "offscreen lost job " + j.id,
         });
       }
-    } else if (j.route === "frame" && !j.frameSettled && idle() > 10 * 60_000) {
+    } else if (j.route === "frame" && j.frameSettled) {
+      // Settled but never finished (worker died between the result and finishJob).
+      if (idle() > 30_000) finishJob(j, "error", { error: "Lost track of the in-page download; check your Downloads folder.", detail: "frame job settled but unfinished" });
+    } else if (j.route === "frame" && idle() > 10 * 60_000) {
       finishJob(j, "error", { error: "Lost track of the in-page download; check your Downloads folder.", detail: "frame job idle" });
+    } else if ((!j.route || j.route === "loom-api") && (j.status === "saving" || j.status === "queued")) {
+      // Orphan: nothing drives it (no offscreen job, no Chrome download id).
+      if (idle() > 30_000) finishJob(j, "error", { error: "The download stopped unexpectedly. Please try again.", detail: "orphaned " + j.status + " job, route " + (j.route || "none") });
     }
   }
 }
@@ -823,14 +872,16 @@ async function startDownload(job, url, ext) {
   const filename = job.saveAs ? sanitize(job.item.name) + ext : targetName(job, ext);
   // Auto mode saves silently: hide Chrome's download bubble only while our own
   // file is being written (setUiOptions is browser-wide). Save-As needs the UI.
+  // Both modes record their need on the job and go through syncDownloadUi, so the
+  // browser-wide setting is derived from all jobs, not last-write-wins.
   if (job.saveAs) {
     job.saveStartedAt = Date.now();
-    await setDownloadUi(true);
+    job.uiShow = true;
   } else {
     job.uiHold = true;
-    persistNow("jobs");
-    await setDownloadUi(false);
   }
+  persistNow("jobs");
+  await syncDownloadUi();
   if (isTerminal(job)) return syncDownloadUi(); // canceled meanwhile
   let id;
   try {
@@ -917,8 +968,12 @@ async function setDownloadUi(enabled) {
   } catch {}
 }
 // The UI is off exactly while an auto-mode download of ours is in flight.
+// A Save-As job (uiShow) needs the dialog/bubble, which wins over auto holds.
 function syncDownloadUi() {
-  return setDownloadUi(![...jobs.values()].some((j) => j.uiHold && !isTerminal(j)));
+  const live = [...jobs.values()].filter((j) => !isTerminal(j));
+  const show = live.some((j) => j.uiShow);
+  const hold = live.some((j) => j.uiHold);
+  return setDownloadUi(show || !hold);
 }
 
 // --- Auth rules ----------------------------------------------------------------
@@ -1012,6 +1067,10 @@ async function installAuthRules(job, itemUrl) {
   const pageDomain = regDomain(hostOf(job.pageUrl));
   const domains = [...new Set([regDomain(hostOf(itemUrl)), pageDomain, "loom.com", "b-cdn.net"])].filter(Boolean);
   const rules = [];
+  // Rules from an earlier run of this job (reconcile re-run) are replaced, not
+  // leaked. The Loom referer rule (ruleBase+9) is owned by tryLoomApi; keep it.
+  const loomRule = job.ruleBase + 9;
+  const prev = (job.ruleIds || []).filter((id) => id !== loomRule);
   for (let i = 0; i < domains.length && i < 8; i++) {
     // A shared suffix like b-cdn.net gets the Referer only, never pooled cookies.
     const cookie = isPublicSuffix(domains[i]) ? "" : await cookieHeaderForDomain(domains[i], topSite);
@@ -1026,8 +1085,14 @@ async function installAuthRules(job, itemUrl) {
       condition: ownRequests([domains[i]]),
     });
   }
-  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: rules.map((r) => r.id), addRules: rules });
-  return [...new Set([...(job.ruleIds || []), ...rules.map((r) => r.id)])];
+  // Finished (canceled) while we awaited cookies: install nothing.
+  if (isTerminal(job)) {
+    if (prev.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: prev }).catch(() => {});
+    return (job.ruleIds || []).includes(loomRule) ? [loomRule] : [];
+  }
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [...new Set([...prev, ...rules.map((r) => r.id)])], addRules: rules });
+  const keepLoom = (job.ruleIds || []).includes(loomRule) ? [loomRule] : [];
+  return [...new Set([...keepLoom, ...rules.map((r) => r.id)])];
 }
 
 // Remove leftovers: legacy persistent dynamic rules (≤1.11 rewrote Cookie/Referer
@@ -1089,6 +1154,7 @@ async function tryLoomApi(job) {
     // Send the Loom page as referer (like Loom's own player) for our probe and
     // the offscreen HLS fetches of the signed URL.
     const ruleId = job.ruleBase + 9;
+    if (isTerminal(job)) return { error: "canceled" }; // don't add rules to a finished job
     await chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: [ruleId],
       addRules: [
@@ -1100,6 +1166,11 @@ async function tryLoomApi(job) {
         },
       ],
     });
+    if (isTerminal(job)) {
+      // Finished while the rule was being added: remove it right away.
+      chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+      return { error: "canceled" };
+    }
     job.ruleIds = [...new Set([...(job.ruleIds || []), ruleId])];
 
     // Loom's URL may have no file extension: HLS playlists start with #EXTM3U.
@@ -1394,13 +1465,13 @@ async function frameAssembler(playlistUrl, kind, filename, quality, jobId) {
       const keyCache = new Map();
       function getKey(uri) {
         if (!keyCache.has(uri)) {
-          keyCache.set(
-            uri,
-            (async () => {
-              const buf = await (await f(uri, "Key failed")).arrayBuffer();
-              return crypto.subtle.importKey("raw", buf, "AES-CBC", false, ["decrypt"]);
-            })()
-          );
+          const p = (async () => {
+            const buf = await (await f(uri, "Key failed")).arrayBuffer();
+            return crypto.subtle.importKey("raw", buf, "AES-CBC", false, ["decrypt"]);
+          })();
+          // Don't cache a rejection forever: a later worker may retry the fetch.
+          p.catch(() => keyCache.delete(uri));
+          keyCache.set(uri, p);
         }
         return keyCache.get(uri);
       }
@@ -1426,7 +1497,7 @@ async function frameAssembler(playlistUrl, kind, filename, quality, jobId) {
       let failed = null;
       async function worker() {
         while (!failed) {
-          if (canceled) failed = new Error("canceled");
+          if (canceled) failed ||= new Error("canceled"); // keep a real error
           const i = next++;
           if (failed || i >= segs.length) return;
           const s = segs[i];

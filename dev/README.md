@@ -21,3 +21,11 @@ cover logic; still check a real lesson in Chrome after changes.
 `node dev/pack.cjs` — builds a clean zip of only the runtime extension files
 into `dev/dist/my-video-downloader-v<version>.zip` (excluding `dev/`, backups,
 and editor files).
+
+## Benchmarks (`dev/bench/`, not part of run-all)
+
+`node dev/bench/run.cjs [--runs N] [filter…]` — median/p95 wall + CPU and peak RSS per workload
+(offscreen assembly with a stub ffmpeg, service-worker list/progress/detection, popup render).
+`node dev/bench/ab.cjs <baseline-offscreen.js>` — interleaved A/B against another copy of offscreen.js.
+`node dev/bench/gen-big-fixture.cjs` then `node dev/bench/ffmpeg-real.cjs` — real ffmpeg.wasm time breakdown.
+`node dev/bench/profsum.cjs <cpuprofile dir>` — summarize `node --cpu-prof` output.
