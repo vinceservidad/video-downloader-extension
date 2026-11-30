@@ -57,7 +57,8 @@ const mb = (n) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + " MB";
 const baseOf = (p) => (p || "").replace(/\\/g, "/").split("/").pop();
 
 function statusText(job) {
-  const pct = job.total ? Math.floor((job.done / job.total) * 100) : null;
+  // Clamped like the progress bar: a counter can overshoot its total (e.g. segments retried).
+  const pct = job.total ? Math.max(0, Math.min(100, Math.floor((job.done / job.total) * 100))) : null;
   switch (job.status) {
     case "starting":
       return job.stage === "loom" ? "Asking Loom for the video…" : "Starting…";
@@ -333,8 +334,11 @@ function applyJob(job) {
   if (activeTabId === null || job.tabId !== activeTabId) return;
   const prev = jobsByUrl.get(job.url);
   // Never let an older snapshot (e.g. the popup:list reply) undo a newer update,
-  // but still make sure the newest one has a card.
-  if (!prev || prev.updatedAt <= job.updatedAt) jobsByUrl.set(job.url, job);
+  // but still make sure the newest one has a card. With an equal stamp (same
+  // millisecond), a terminal snapshot of the same job is never replaced by an
+  // active one: finished jobs stay finished.
+  const sameStampStale = prev && prev.updatedAt === job.updatedAt && prev.id === job.id && !ACTIVE.has(prev.status) && ACTIVE.has(job.status);
+  if (!prev || (prev.updatedAt <= job.updatedAt && !sameStampStale)) jobsByUrl.set(job.url, job);
   const latest = jobsByUrl.get(job.url);
   if (phase === "ready" && !cards.has(job.url)) addJobCard(latest);
   cards.get(job.url)?.show(latest);

@@ -264,6 +264,9 @@ async function readBody(res, onChunk, signal) {
 }
 
 function concatChunks(chunks, n) {
+  // One chunk that is its whole buffer: hand it over instead of copying it.
+  const only = chunks.length === 1 ? chunks[0] : null;
+  if (only && only.byteOffset === 0 && only.byteLength === only.buffer.byteLength && only.buffer instanceof ArrayBuffer) return only.buffer;
   const out = new Uint8Array(n);
   let o = 0;
   for (const c of chunks) {
@@ -273,9 +276,12 @@ function concatChunks(chunks, n) {
   return out.buffer;
 }
 
-// Fetch a (small) resource fully. With a [start, end] range, also reports
-// whether the server ignored Range and sent the whole file (`whole`).
-async function fetchRange(url, label, { signal, range } = {}) {
+// Fetch a resource fully. With a [start, end] range, also reports whether the
+// server ignored Range and sent the whole file (`whole`). With `asBlob`, the
+// body comes back as a Blob built straight from the chunks it arrived in
+// (`blob`) instead of being concatenated into one ArrayBuffer first: that skips
+// a full copy of every segment that doesn't need to be decrypted.
+async function fetchRange(url, label, { signal, range, asBlob } = {}) {
   const headers = range ? { Range: `bytes=${range[0]}-${range[1]}` } : undefined;
   for (let i = 0; ; i++) {
     const res = await fetchOk(url, label, { signal, headers });
@@ -283,6 +289,7 @@ async function fetchRange(url, label, { signal, range } = {}) {
     let n = 0;
     try {
       await readBody(res, (c) => (chunks.push(c), (n += c.byteLength)), signal);
+      if (asBlob && !(range && res.status === 200)) return { blob: new Blob(chunks) };
       const buf = concatChunks(chunks, n);
       if (range && res.status === 200) return { buf: buf.slice(range[0], range[1] + 1), whole: buf };
       return { buf };
@@ -562,23 +569,29 @@ async function fetchStream(parsed, tick, signal, concurrency) {
   // Byte-range segments: if the server ignores Range (sends the whole file),
   // keep that one copy and slice it for every other range of the same URL.
   const rangeMode = new Map(); // url -> Promise<Blob | null>
-  async function segmentBytes(s, label) {
-    if (!s.range) return fetchBytes(s.url, label, { signal });
+  // Resolves to an ArrayBuffer, or to a Blob when `asBlob` (segments that
+  // aren't encrypted never need to be one contiguous buffer).
+  async function segmentBytes(s, label, asBlob) {
+    const out = (r) => (asBlob ? r.blob || new Blob([r.buf]) : r.buf || r.blob.arrayBuffer());
+    if (!s.range) return out(await fetchRange(s.url, label, { signal, asBlob }));
     if (!rangeMode.has(s.url)) {
       let settle;
       rangeMode.set(s.url, new Promise((r) => (settle = r)));
       try {
-        const { buf, whole } = await fetchRange(s.url, label, { signal, range: s.range });
-        settle(whole ? new Blob([whole]) : null);
-        return buf;
+        const r = await fetchRange(s.url, label, { signal, range: s.range, asBlob });
+        settle(r.whole ? new Blob([r.whole]) : null);
+        return out(r);
       } catch (e) {
         settle(null);
         throw e;
       }
     }
     const whole = await rangeMode.get(s.url);
-    if (whole) return whole.slice(s.range[0], s.range[1] + 1).arrayBuffer();
-    return fetchBytes(s.url, label, { signal, range: s.range });
+    if (whole) {
+      const part = whole.slice(s.range[0], s.range[1] + 1);
+      return asBlob ? part : part.arrayBuffer();
+    }
+    return out(await fetchRange(s.url, label, { signal, range: s.range, asBlob }));
   }
 
   let initBlob = null;
@@ -603,12 +616,14 @@ async function fetchStream(parsed, tick, signal, concurrency) {
       if (i >= segs.length) return;
       const s = segs[i];
       try {
-        let buf = await segmentBytes(s, `Segment ${i + 1}/${segs.length} failed`);
+        const label = `Segment ${i + 1}/${segs.length} failed`;
         if (s.key) {
+          const buf = await segmentBytes(s, label, false);
           const k = await getKey(s.key.uri);
-          buf = await crypto.subtle.decrypt({ name: "AES-CBC", iv: ivFor(s.key, s.seq) }, k, buf);
+          results[i] = new Blob([await crypto.subtle.decrypt({ name: "AES-CBC", iv: ivFor(s.key, s.seq) }, k, buf)]);
+        } else {
+          results[i] = await segmentBytes(s, label, true);
         }
-        results[i] = new Blob([buf]);
       } catch (e) {
         failed ||= e;
         return;
@@ -621,18 +636,64 @@ async function fetchStream(parsed, tick, signal, concurrency) {
   return initBlob ? [initBlob, ...results] : results;
 }
 
-async function assembleHls(playlistUrl, quality, rep, job) {
-  // Aborted by a cancel (job.ctrl) or when either stream fails, so the other
-  // stream's workers stop fetching instead of running on in the background.
+// Aborted by a cancel (job.ctrl) or when either stream fails, so the other
+// stream's workers stop fetching instead of running on in the background.
+async function withInnerAbort(job, fn) {
   const inner = new AbortController();
-  const signal = inner.signal;
   if (job.ctrl.signal.aborted) inner.abort();
   job.ctrl.signal.addEventListener("abort", () => inner.abort(), { once: true });
   try {
-    return await assembleHlsInner(playlistUrl, quality, rep, job, signal);
+    return await fn(inner.signal);
   } finally {
     inner.abort();
   }
+}
+
+// Download both tracks, then mux (video+audio) or remux (single stream) with
+// ffmpeg. `o`: vExt/aExt/outExt, avMode/mode (result labels), fallback(parts).
+async function fetchAndMux(job, rep, signal, video, audio, o) {
+  const total = video.segments.length + (video.init ? 1 : 0) + (audio ? audio.segments.length + (audio.init ? 1 : 0) : 0);
+  let done = 0;
+  const tick = () => rep("download", ++done, total);
+  rep("download", 0, total);
+
+  const [videoParts, audioParts] = await Promise.all([
+    fetchStream(video, tick, signal, audio ? 12 : 16),
+    audio ? fetchStream(audio, tick, signal, 6) : null,
+  ]);
+
+  // Separate audio track -> mux video + audio with ffmpeg (lossless copy).
+  if (audioParts) {
+    rep("mux", 0, 100);
+    const out = await ffmpegRemux(
+      job,
+      [
+        { name: "v." + o.vExt, blob: new Blob(videoParts) },
+        { name: "a." + o.aExt, blob: new Blob(audioParts) },
+      ],
+      ["-map", "0:v:0", "-map", "1:a:0"],
+      rep,
+      o.outExt
+    );
+    return { blob: out, ext: o.outExt, mode: o.avMode };
+  }
+
+  // Single stream (video with muxed audio): remux to a regular MP4 so players
+  // get a real duration/seek index. Fall back to the lighter paths if ffmpeg
+  // can't (e.g. the output wouldn't fit its 2GB heap).
+  rep("mux", 0, 100);
+  try {
+    const out = await ffmpegRemux(job, [{ name: "v." + o.vExt, blob: new Blob(videoParts) }], ["-map", "0:v?", "-map", "0:a?"], rep, o.outExt);
+    return { blob: out, ext: o.outExt, mode: o.mode };
+  } catch (e) {
+    if (signal.aborted) throw e;
+    transition(job, "finalizing"); // non-ffmpeg fallback: a cancel must not reset ffmpeg
+    return o.fallback(videoParts);
+  }
+}
+
+async function assembleHls(playlistUrl, quality, rep, job) {
+  return withInnerAbort(job, (signal) => assembleHlsInner(playlistUrl, quality, rep, job, signal));
 }
 
 async function assembleHlsInner(playlistUrl, quality, rep, job, signal) {
@@ -667,47 +728,17 @@ async function assembleHlsInner(playlistUrl, quality, rep, job, signal) {
   if (!video.segments.length) throw new Error("No media segments found in playlist.");
   if (audio && !audio.segments.length) audio = null;
 
-  const total = video.segments.length + (video.init ? 1 : 0) + (audio ? audio.segments.length + (audio.init ? 1 : 0) : 0);
-  let done = 0;
-  const tick = () => rep("download", ++done, total);
-  rep("download", 0, total);
-
-  const [videoParts, audioParts] = await Promise.all([
-    fetchStream(video, tick, signal, audio ? 12 : 16),
-    audio ? fetchStream(audio, tick, signal, 6) : null,
-  ]);
-  const vExt = video.isFmp4 ? "mp4" : "ts";
-
-  // Separate audio track -> mux video + audio with ffmpeg (lossless copy).
-  if (audioParts) {
-    rep("mux", 0, 100);
-    const out = await ffmpegRemux(
-      job,
-      [
-        { name: "v." + vExt, blob: new Blob(videoParts) },
-        { name: "a." + (audio.isFmp4 ? "mp4" : "ts"), blob: new Blob(audioParts) },
-      ],
-      ["-map", "0:v:0", "-map", "1:a:0"],
-      rep
-    );
-    return { blob: out, ext: ".mp4", mode: "av-mux" };
-  }
-
-  // Single stream (video with muxed audio): remux to a regular MP4 so players
-  // get a real duration/seek index. Fall back to the lighter paths if ffmpeg
-  // can't (e.g. the output wouldn't fit its 2GB heap).
-  const whole = new Blob(videoParts);
-  rep("mux", 0, 100);
-  try {
-    const out = await ffmpegRemux(job, [{ name: "v." + vExt, blob: whole }], ["-map", "0:v?", "-map", "0:a?"], rep);
-    return { blob: out, ext: ".mp4", mode: video.isFmp4 ? "fmp4-mp4" : "hls-mp4" };
-  } catch (e) {
-    if (signal.aborted) throw e;
-    transition(job, "finalizing"); // non-ffmpeg fallback: a cancel must not reset ffmpeg
-    if (video.isFmp4) return { blob: new Blob(videoParts, { type: "video/mp4" }), ext: ".mp4", mode: "fmp4" };
-    const mp4 = await transmuxTsToMp4(videoParts, signal);
-    return { blob: mp4, ext: ".mp4", mode: "hls-mp4-muxjs" };
-  }
+  return fetchAndMux(job, rep, signal, video, audio, {
+    vExt: video.isFmp4 ? "mp4" : "ts",
+    aExt: audio?.isFmp4 ? "mp4" : "ts",
+    outExt: ".mp4",
+    avMode: "av-mux",
+    mode: video.isFmp4 ? "fmp4-mp4" : "hls-mp4",
+    fallback: async (parts) =>
+      video.isFmp4
+        ? { blob: new Blob(parts, { type: "video/mp4" }), ext: ".mp4", mode: "fmp4" }
+        : { blob: await transmuxTsToMp4(parts, signal), ext: ".mp4", mode: "hls-mp4-muxjs" },
+  });
 }
 
 // --------------------------------------------------------------- DASH helpers
@@ -882,15 +913,7 @@ function dashTrackToParsed(rep, aset, period, mpd, mpdUrl, signQuery) {
 }
 
 async function assembleDash(mpdUrl, quality, rep, job) {
-  const inner = new AbortController();
-  const signal = inner.signal;
-  if (job.ctrl.signal.aborted) inner.abort();
-  job.ctrl.signal.addEventListener("abort", () => inner.abort(), { once: true });
-  try {
-    return await assembleDashInner(mpdUrl, quality, rep, job, signal);
-  } finally {
-    inner.abort();
-  }
+  return withInnerAbort(job, (signal) => assembleDashInner(mpdUrl, quality, rep, job, signal));
 }
 
 async function assembleDashInner(mpdUrl, quality, rep, job, signal) {
@@ -937,44 +960,17 @@ async function assembleDashInner(mpdUrl, quality, rep, job, signal) {
 
   loadFFmpeg().catch(() => {});
 
-  const total = video.segments.length + (video.init ? 1 : 0) + (audio ? audio.segments.length + (audio.init ? 1 : 0) : 0);
-  let done = 0;
-  const tick = () => rep("download", ++done, total);
-  rep("download", 0, total);
-
-  const [videoParts, audioParts] = await Promise.all([
-    fetchStream(video, tick, signal, audio ? 12 : 16),
-    audio ? fetchStream(audio, tick, signal, 6) : null,
-  ]);
   const vExt = dashMime(bestV.rep, bestV.aset).includes("webm") ? "webm" : "mp4";
   const aExt = bestA && dashMime(bestA.rep, bestA.aset).includes("webm") ? "webm" : "mp4";
-  const outExt = vExt === "webm" && (!audioParts || aExt === "webm") ? ".webm" : ".mp4";
-
-  if (audioParts) {
-    rep("mux", 0, 100);
-    const out = await ffmpegRemux(
-      job,
-      [
-        { name: "v." + vExt, blob: new Blob(videoParts) },
-        { name: "a." + aExt, blob: new Blob(audioParts) },
-      ],
-      ["-map", "0:v:0", "-map", "1:a:0"],
-      rep,
-      outExt
-    );
-    return { blob: out, ext: outExt, mode: "dash-av-mux" };
-  }
-
-  const whole = new Blob(videoParts);
-  rep("mux", 0, 100);
-  try {
-    const out = await ffmpegRemux(job, [{ name: "v." + vExt, blob: whole }], ["-map", "0:v?", "-map", "0:a?"], rep, outExt);
-    return { blob: out, ext: outExt, mode: "dash-mp4" };
-  } catch (e) {
-    if (signal.aborted) throw e;
-    transition(job, "finalizing");
-    return { blob: new Blob(videoParts, { type: vExt === "webm" ? "video/webm" : "video/mp4" }), ext: outExt, mode: "dash-raw" };
-  }
+  const outExt = vExt === "webm" && (!audio || aExt === "webm") ? ".webm" : ".mp4";
+  return fetchAndMux(job, rep, signal, video, audio, {
+    vExt,
+    aExt,
+    outExt,
+    avMode: "dash-av-mux",
+    mode: "dash-mp4",
+    fallback: (parts) => ({ blob: new Blob(parts, { type: vExt === "webm" ? "video/webm" : "video/mp4" }), ext: outExt, mode: "dash-raw" }),
+  });
 }
 
 // Repackage MPEG-TS into fragmented MP4 with mux.js (no re-encode), one

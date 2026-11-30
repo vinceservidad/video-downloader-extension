@@ -838,7 +838,7 @@ async function reconcileJobs() {
       if (!d) finishJob(j, "error", { error: "The download disappeared from Chrome's list.", detail: "download " + j.downloadId + " missing" });
       else if (d.state !== "in_progress") onDownloadEnded(j, d.state, d.error, d.filename);
     } else if (j.status === "starting") {
-      if (!running.has(j.id)) runJob(j).catch((e) => failJob(j.id, e));
+      runJob(j).catch((e) => failJob(j.id, e));
     } else if (j.route === "offscreen") {
       if (known === undefined) {
         if (!(await hasOffscreen())) known = new Set(); // document gone: nothing is running

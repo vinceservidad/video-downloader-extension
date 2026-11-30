@@ -11,7 +11,7 @@ if (!fs.existsSync(path.join(__dirname, 'fixtures', 'direct.mp4')) || !fs.exists
   if (g.status !== 0) { console.error(g.stdout, g.stderr); process.exit(1); }
 }
 let failed = 0;
-for (const f of ['run-offscreen.cjs', 'run-queue.cjs', 'sw-tests.cjs', 'popup-tests.cjs', 'regressions.cjs']) {
+for (const f of ['run-offscreen.cjs', 'run-queue.cjs', 'sw-tests.cjs', 'popup-tests.cjs', 'regressions.cjs', 'properties.cjs']) {
   const r = run(f);
   const out = (r.stdout || '').split('\n').filter((l) => l && !l.startsWith('['));
   if (r.status !== 0) failed++;

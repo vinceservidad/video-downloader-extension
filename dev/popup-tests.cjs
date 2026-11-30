@@ -153,6 +153,39 @@ const loomWorld = (opts = {}) => createWorld({ frames: { 1: [topFrame(), { frame
     ok(/isn't responding/.test(t) && !/No videos detected/.test(t), 'text ' + t);
   });
 
+  await test('status text never shows a percentage above 100 (done > total)', async () => {
+    const w = loomWorld();
+    w.startSW(); await tick();
+    const p = openPopup(w);
+    await tick(100);
+    const base = { id: 'j', tabId: 1, url: 'u', kind: 'hls', done: 15, total: 10 };
+    for (const status of ['downloading', 'muxing']) {
+      for (const route of ['', 'frame']) {
+        const t = p.ctx.statusText({ ...base, status, route });
+        ok(![...t.matchAll(/(\d+)%/g)].some((m) => +m[1] > 100), `${status}/${route}: ${t}`);
+      }
+    }
+    ok(/Downloading 100% \(15\/10/.test(p.ctx.statusText({ ...base, status: 'downloading', route: '' })), 'clamped to 100');
+  });
+
+  await test('equal updatedAt: an active snapshot never replaces the terminal one of the same job', async () => {
+    const w = loomWorld();
+    w.startSW(); await tick();
+    const p = openPopup(w);
+    await tick(100);
+    const U = 'https://example.test/eq.m3u8';
+    const mk = (id, status, at) => ({ id, tabId: 1, url: U, name: 'n', kind: 'hls', status, stage: '', done: 0, total: 0, route: '', updatedAt: at, downloadId: null });
+    const shown = () => require('vm').runInContext('jobsByUrl', p.ctx).get(U);
+    p.ctx.applyJob(mk('a', 'downloading', 1));
+    p.ctx.applyJob(mk('a', 'done', 5));
+    p.ctx.applyJob(mk('a', 'saving', 5)); // e.g. the popup:list reply built in the same millisecond
+    ok(shown().status === 'done', 'shows ' + shown().status);
+    p.ctx.applyJob(mk('b', 'downloading', 5)); // a retry (new job id) in the same millisecond is not "the same job"
+    ok(shown().id === 'b', 'retry job should win, shows ' + shown().id);
+    p.ctx.applyJob(mk('b', 'downloading', 4)); // strictly older still loses
+    ok(shown().updatedAt === 5, 'older snapshot replaced newer');
+  });
+
   const failed = results.filter((r) => r[1] !== 'PASS').length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
   process.exit(failed ? 1 : 0);
